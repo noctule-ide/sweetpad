@@ -278,8 +278,8 @@ struct Server {
     arch: Option<String>,
     xcode: Option<PathBuf>,
     derived_data_path: Option<PathBuf>,
-    /// The directory of the index advertised to the client, from `bsp.json`'s
-    /// `indexDirectory`; `None` means Xcode's (see [`Self::index_paths`]).
+    /// `bsp.json`'s `indexDirectory` (see [`Self::index_directory`]). Fixed at
+    /// startup: the client reads the index paths only at `build/initialize`.
     index_directory: Option<PathBuf>,
     /// The settings the project's builds pass on the command line, from the
     /// caller, applied to every resolution and to the prepare build above the
@@ -484,9 +484,7 @@ struct ResolvedConfig {
     arch: Option<String>,
     xcode: Option<PathBuf>,
     derived_data_path: Option<PathBuf>,
-    /// `bsp.json`'s `indexDirectory`: an index of the client's own instead of
-    /// the one Xcode's builds write into DerivedData. Kept as written, a
-    /// relative path resolves against the DerivedData folder.
+    /// `bsp.json`'s `indexDirectory`, relative to the DerivedData folder.
     index_directory: Option<PathBuf>,
     /// Debug log file: from `bsp.json`'s `logPath`, else `$SWEETPAD_BSP_LOG`.
     log_path: Option<PathBuf>,
@@ -626,7 +624,10 @@ impl ResolvedConfig {
                 .cloned()
                 .or_else(|| pull("derivedDataPath"))
                 .map(&resolve),
-            index_directory: pull("indexDirectory").map(PathBuf::from),
+            // empty would name the DerivedData folder itself
+            index_directory: pull("indexDirectory")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from),
             log_path: pull("logPath").map(&resolve).or_else(env_log),
             socket: pull("socket").map(&resolve),
             command_line,
@@ -1209,16 +1210,12 @@ impl Server {
         self.push_status("ready", None);
         // Advertise the per-file options extension and `prepareProvider`, so
         // sourcekit-lsp's background indexing delegates `buildTarget/prepare` to
-        // us (we build dependency modules on demand). When we can locate the
-        // build's DerivedData, also advertise its index store for project-wide
-        // navigation from the index-while-building data.
+        // us (we build dependency modules on demand). Also advertise the index
+        // for project-wide navigation ([`Self::index_directory`]).
         let mut data = json!({ "sourceKitOptionsProvider": true, "prepareProvider": true });
-        let (store, database) = self.index_paths();
-        if let Some(store) = store {
-            data["indexStorePath"] = json!(store.to_string_lossy());
-        }
-        if let Some(database) = database {
-            data["indexDatabasePath"] = json!(database.to_string_lossy());
+        if let Some(directory) = self.index_directory() {
+            data["indexStorePath"] = json!(directory.join("DataStore").to_string_lossy());
+            data["indexDatabasePath"] = json!(directory.join("IndexDatabase").to_string_lossy());
         }
         json!({
             "displayName": "sweetpad",
@@ -1230,28 +1227,22 @@ impl Server {
         })
     }
 
-    /// The index store and database the client reads: `DataStore` and
-    /// `IndexDatabase` in the directory `bsp.json` names, else in the
-    /// `Index.noindex` of the build's DerivedData, which Xcode's builds write,
-    /// too. A relative directory resolves against the DerivedData folder, so
-    /// an index of the client's own, e.g. `Noctule.noindex`, sits next to
-    /// Xcode's and goes away with it. Its own index keeps the client off the
-    /// units of builds it never refreshes, e.g. another platform's, whose
-    /// stale occurrences would otherwise show up beside the current ones.
-    /// `(None, None)` when DerivedData can't be located and the directory
-    /// isn't absolute.
-    fn index_paths(&self) -> (Option<PathBuf>, Option<PathBuf>) {
-        let directory = match &self.index_directory {
+    /// The directory of the client's index (`DataStore`, `IndexDatabase`).
+    ///
+    /// By default Xcode's `Index.noindex`, which builds fill, too.
+    /// `indexDirectory` gives the client its own, without the stale units of
+    /// builds it never refreshes. A relative one resolves against the
+    /// DerivedData folder. Only the client's background indexing fills it.
+    ///
+    /// `None` without DerivedData and without an absolute directory.
+    fn index_directory(&self) -> Option<PathBuf> {
+        match &self.index_directory {
             Some(dir) if dir.is_absolute() => Some(dir.clone()),
             dir => self.derived_data().map(|l| {
                 l.folder
                     .join(dir.as_deref().unwrap_or(Path::new("Index.noindex")))
             }),
-        };
-        (
-            directory.as_ref().map(|d| d.join("DataStore")),
-            directory.map(|d| d.join("IndexDatabase")),
-        )
+        }
     }
 
     /// Where the build's DerivedData lands: under the `--derived-data-path`
@@ -1863,7 +1854,8 @@ impl Server {
                 // but can leave the store path empty; SYMROOT/OBJROOT don't set it.
                 // The resulting `-index-store-path -Xcc` treats -Xcc as the path
                 // and writes into <project>.xcodeproj/-Xcc (#345).
-                // Keep this path aligned with initialize's indexStorePath.
+                // Xcode's index even with `indexDirectory`: another path
+                // changes the compile commands and forces full rebuilds.
                 (
                     "INDEX_DATA_STORE_DIR",
                     dd.folder.join("Index.noindex/DataStore"),
