@@ -278,6 +278,9 @@ struct Server {
     arch: Option<String>,
     xcode: Option<PathBuf>,
     derived_data_path: Option<PathBuf>,
+    /// The directory of the index advertised to the client, from `bsp.json`'s
+    /// `indexDirectory`; `None` means Xcode's (see [`Self::index_paths`]).
+    index_directory: Option<PathBuf>,
     /// The settings the project's builds pass on the command line, from the
     /// caller, applied to every resolution and to the prepare build above the
     /// ones `bsp.json` carries (see [`Self::command_line`]).
@@ -481,6 +484,10 @@ struct ResolvedConfig {
     arch: Option<String>,
     xcode: Option<PathBuf>,
     derived_data_path: Option<PathBuf>,
+    /// `bsp.json`'s `indexDirectory`: an index of the client's own instead of
+    /// the one Xcode's builds write into DerivedData. Kept as written, a
+    /// relative path resolves against the DerivedData folder.
+    index_directory: Option<PathBuf>,
     /// Debug log file: from `bsp.json`'s `logPath`, else `$SWEETPAD_BSP_LOG`.
     log_path: Option<PathBuf>,
     /// Telemetry socket to bind, assigned by the extension in `bsp.json`. `None`
@@ -557,6 +564,7 @@ impl ResolvedConfig {
             arch: flags.get("arch").cloned(),
             xcode: flags.get("xcode").map(PathBuf::from),
             derived_data_path: flags.get("derived-data-path").map(PathBuf::from),
+            index_directory: None,
             log_path: env_log(),
             socket: None,
             command_line: CommandLine::default(),
@@ -618,6 +626,7 @@ impl ResolvedConfig {
                 .cloned()
                 .or_else(|| pull("derivedDataPath"))
                 .map(&resolve),
+            index_directory: pull("indexDirectory").map(PathBuf::from),
             log_path: pull("logPath").map(&resolve).or_else(env_log),
             socket: pull("socket").map(&resolve),
             command_line,
@@ -810,6 +819,7 @@ impl Server {
             arch: config.arch,
             xcode: config.xcode,
             derived_data_path: config.derived_data_path,
+            index_directory: config.index_directory,
             command_line,
             targets,
             log,
@@ -1203,10 +1213,12 @@ impl Server {
         // build's DerivedData, also advertise its index store for project-wide
         // navigation from the index-while-building data.
         let mut data = json!({ "sourceKitOptionsProvider": true, "prepareProvider": true });
-        if let Some(dd) = self.derived_data().map(|l| l.folder) {
-            data["indexStorePath"] = json!(dd.join("Index.noindex/DataStore").to_string_lossy());
-            data["indexDatabasePath"] =
-                json!(dd.join("Index.noindex/IndexDatabase").to_string_lossy());
+        let (store, database) = self.index_paths();
+        if let Some(store) = store {
+            data["indexStorePath"] = json!(store.to_string_lossy());
+        }
+        if let Some(database) = database {
+            data["indexDatabasePath"] = json!(database.to_string_lossy());
         }
         json!({
             "displayName": "sweetpad",
@@ -1216,6 +1228,30 @@ impl Server {
             "dataKind": "sourceKit",
             "data": data,
         })
+    }
+
+    /// The index store and database the client reads: `DataStore` and
+    /// `IndexDatabase` in the directory `bsp.json` names, else in the
+    /// `Index.noindex` of the build's DerivedData, which Xcode's builds write,
+    /// too. A relative directory resolves against the DerivedData folder, so
+    /// an index of the client's own, e.g. `Noctule.noindex`, sits next to
+    /// Xcode's and goes away with it. Its own index keeps the client off the
+    /// units of builds it never refreshes, e.g. another platform's, whose
+    /// stale occurrences would otherwise show up beside the current ones.
+    /// `(None, None)` when DerivedData can't be located and the directory
+    /// isn't absolute.
+    fn index_paths(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        let directory = match &self.index_directory {
+            Some(dir) if dir.is_absolute() => Some(dir.clone()),
+            dir => self.derived_data().map(|l| {
+                l.folder
+                    .join(dir.as_deref().unwrap_or(Path::new("Index.noindex")))
+            }),
+        };
+        (
+            directory.as_ref().map(|d| d.join("DataStore")),
+            directory.map(|d| d.join("IndexDatabase")),
+        )
     }
 
     /// Where the build's DerivedData lands: under the `--derived-data-path`

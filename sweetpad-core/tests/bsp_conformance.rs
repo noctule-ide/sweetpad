@@ -1577,3 +1577,84 @@ fn an_exit_during_the_warm_up_stops_its_swiftc_and_leaves_nothing() {
     );
     assert_eq!(entries(&tmp), Vec::<String>::new());
 }
+
+/// `indexDirectory` of `bsp.json` replaces the index of the DerivedData in
+/// `build/initialize`, so the client reads an index of its own instead of the
+/// one Xcode's builds write, too. A relative directory sits in the DerivedData
+/// folder, next to Xcode's `Index.noindex`; an absolute one is taken as is.
+#[test]
+fn bsp_initialize_advertises_index_directory_of_bsp_json() {
+    let dd = "/tmp/sweetpad-bsp-index-dd";
+    let workspace = sweetpad_core::scratch::ScratchDir::new("sweetpad-bsp-index").unwrap();
+    let absolute = workspace.join("index");
+    for (directory, expected) in [
+        (
+            "Noctule.noindex".to_string(),
+            format!("{dd}/Noctule.noindex"),
+        ),
+        (
+            absolute.to_string_lossy().into_owned(),
+            absolute.to_string_lossy().into_owned(),
+        ),
+    ] {
+        let config = json!({
+            "workspacePath": workspace.to_string_lossy(),
+            "projectPath": project(),
+            "derivedDataPath": dd,
+            "indexDirectory": directory,
+        });
+        let init = initialize_with_bsp_json(&workspace, &config);
+        assert_eq!(
+            init.pointer("/data/indexStorePath").and_then(Value::as_str),
+            Some(format!("{expected}/DataStore").as_str()),
+            "indexStorePath of {directory}"
+        );
+        assert_eq!(
+            init.pointer("/data/indexDatabasePath")
+                .and_then(Value::as_str),
+            Some(format!("{expected}/IndexDatabase").as_str()),
+            "indexDatabasePath of {directory}"
+        );
+    }
+}
+
+/// The result of `build/initialize` of a server started with `config` as
+/// its `bsp.json`, written into `workspace`.
+fn initialize_with_bsp_json(workspace: &std::path::Path, config: &Value) -> Value {
+    let config_path = workspace.join("bsp.json");
+    std::fs::write(&config_path, config.to_string()).expect("write bsp.json");
+    let messages = [
+        json!({"jsonrpc":"2.0","id":1,"method":"build/initialize","params":{}}),
+        json!({"jsonrpc":"2.0","method":"build/exit"}),
+    ];
+    let mut input = Vec::new();
+    for m in &messages {
+        input.extend(frame(m));
+    }
+    let mut child = bsp_server()
+        .arg("bsp")
+        .arg("--config")
+        .arg(&config_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn bsp server");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&input)
+        .expect("write stdin");
+    let mut out = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut out)
+        .expect("read stdout");
+    child.wait().expect("wait");
+    result_for(&parse_frames(&out), 1)
+        .cloned()
+        .expect("initialize result")
+}
