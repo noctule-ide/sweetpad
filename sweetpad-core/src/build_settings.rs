@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 
 use crate::build_context::{BuildContext, MacVariant, ResolveQuery};
 use sweetpad_lib::destination::RunDestination;
+use sweetpad_lib::resolver::{self, ResolveContext};
+use sweetpad_lib::xcconfig::Assignment;
 use sweetpad_lib::xcspec::Catalog;
-use sweetpad_lib::{catalog_cache, compiler_args, project, scheme, workspace, xcode};
+use sweetpad_lib::{catalog_cache, compiler_args, pif_cache, project, scheme, workspace, xcode};
 
 /// Inputs for a `build-settings` run — the resolved form of the CLI's
 /// `BuildSettingsArgs` / a `xcodebuild -showBuildSettings` invocation. The
@@ -422,7 +424,14 @@ pub fn resolve_file_arguments(
             Err(e) if single => return Err(e.to_string()),
             Err(e) => return Err(format!("{}: {e}", project_path.display())),
         };
-        let settings = &resolved.settings;
+        let (settings, has_package_products) = package_settings(
+            resolved.settings,
+            &ctx.project.path,
+            opts.workspace.as_deref(),
+            target,
+            &query.arch,
+        );
+        let settings = &settings;
         let file_str = file.to_string_lossy().into_owned();
         if file.extension().is_some_and(|e| e == "swift") {
             let mut swift_inputs: Vec<String> =
@@ -441,8 +450,6 @@ pub fn resolve_file_arguments(
             if let Some(derived) = settings.get("DERIVED_SOURCES_DIR") {
                 collect_generated_swift(Path::new(derived), &mut swift_inputs);
             }
-            let has_package_products =
-                project::target_has_package_products(&ctx.project.path, target).unwrap_or(false);
             let macro_plugins = if has_package_products {
                 collect_macro_plugins(settings)
             } else {
@@ -478,6 +485,64 @@ pub fn resolve_file_arguments(
         });
     }
     Err(format!("no project contained target {target}"))
+}
+
+/// `settings` with what the packages `target` links impart to it, as Xcode's
+/// last build recorded it ([`pif_cache`]): the header paths and module maps
+/// of their C targets, which a bridging header importing one needs. And
+/// whether it links any package.
+fn package_settings(
+    settings: BTreeMap<String, String>,
+    project_path: &Path,
+    workspace: Option<&Path>,
+    target: &str,
+    arch: &str,
+) -> (BTreeMap<String, String>, bool) {
+    if !project::target_has_package_products(project_path, target).unwrap_or(false) {
+        return (settings, false);
+    }
+    let (Some(objroot), Some(configuration)) =
+        (settings.get("OBJROOT"), settings.get("CONFIGURATION"))
+    else {
+        return (settings, true);
+    };
+    let container = workspace.map_or_else(
+        || project_path.join("project.xcworkspace"),
+        Path::to_path_buf,
+    );
+    let imparted = pif_cache::imparted_settings(
+        Path::new(objroot),
+        &container,
+        project_path,
+        target,
+        configuration,
+    );
+    if imparted.is_empty() {
+        return (settings, true);
+    }
+    let base: Vec<Assignment> = settings
+        .iter()
+        .map(|(key, value)| Assignment {
+            key: key.clone(),
+            conditions: Vec::new(),
+            value: value.clone(),
+            condition: None,
+        })
+        .collect();
+    let ctx = ResolveContext {
+        sdk: settings.get("SDK_NAME").cloned().unwrap_or_default(),
+        arch: arch.to_string(),
+        configuration: configuration.clone(),
+        variant: "normal".into(),
+    };
+    let merged = resolver::resolve(&[&base, &imparted], &ctx);
+    let mut out = settings;
+    for assignment in &imparted {
+        if let Some(value) = merged.get(&assignment.key) {
+            out.insert(assignment.key.clone(), value.clone());
+        }
+    }
+    (out, true)
 }
 
 /// Recursively append every `.swift` under `dir` to `out` — the build-time
