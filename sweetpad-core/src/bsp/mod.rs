@@ -214,7 +214,7 @@ pub fn run_with(args: &[String], command_line: CommandLine) -> Result<(), String
                     // goes first.
                     server.prepare_queue.push_back(PrepareJob {
                         id: None,
-                        targets: server.current_targets(),
+                        targets: server.warm_up_targets(),
                     });
                 }
             }
@@ -312,6 +312,8 @@ struct Server {
     /// Per-target record of the last prepare, so repeats over unchanged project
     /// files don't re-spawn `xcodebuild`.
     prepared: Mutex<BTreeMap<String, PrepareRecord>>,
+    /// [`Self::scheme_build`] by scheme, with the project-file stamps it read.
+    scheme_builds: Mutex<BTreeMap<String, CachedSchemeBuild>>,
     /// The last prepare failure, in the shape the extension's Doctor prints.
     /// Prepare is best-effort by design, so without this a failure reaches only
     /// the debug log — and a target that never prepares is a target whose ObjC
@@ -443,6 +445,18 @@ struct PrepareProcess {
 
 /// What the last prepare of a target did, so a repeat over unchanged inputs can
 /// be skipped and a failure can be reported.
+/// What a build of a scheme builds, see [`Server::scheme_build`].
+struct SchemeBuild {
+    targets: BTreeSet<String>,
+    /// The SDK of its first build entry, which it's built for.
+    sdk: Option<String>,
+}
+
+struct CachedSchemeBuild {
+    stamps: Vec<Option<(u64, SystemTime)>>,
+    build: Arc<SchemeBuild>,
+}
+
 struct PrepareRecord {
     /// The project-file stamps it ran against — a change means the answer may
     /// differ, so the skip no longer applies.
@@ -831,6 +845,7 @@ impl Server {
             prepare_process: Mutex::new(PrepareProcess::default()),
             prepare_queue: PrepareQueue::default(),
             prepared: Mutex::new(BTreeMap::new()),
+            scheme_builds: Mutex::new(BTreeMap::new()),
             last_prepare_failure: Mutex::new(None),
             catalyst: Mutex::new(CatalystTargets::default()),
             loading_packages: AtomicBool::new(false),
@@ -1533,7 +1548,7 @@ impl Server {
                 "prepare: {target} self-build failed; falling back to xcodebuild"
             ));
         }
-        Some(self.xcodebuild_prepare(target, stamps))
+        Some(self.xcodebuild_prepare(target, &stamps))
     }
 
     /// The last prepare failure's detail, for the terminal status and the Doctor.
@@ -1551,16 +1566,7 @@ impl Server {
         ok: bool,
         detail: Option<String>,
     ) {
-        if let Ok(mut prepared) = self.prepared.lock() {
-            prepared.insert(
-                target.to_string(),
-                PrepareRecord {
-                    stamps,
-                    ok,
-                    at: Instant::now(),
-                },
-            );
-        }
+        self.insert_prepare_record(target, stamps, ok);
         if let Ok(mut slot) = self.last_prepare_failure.lock() {
             *slot = (!ok).then(|| {
                 format!(
@@ -1643,23 +1649,178 @@ impl Server {
         }
     }
 
+    /// The scheme that prepares `target` and the container that lists it.
+    /// The configured scheme where it builds the target for the same SDK: its
+    /// build keeps the outputs the target's own scheme would delete as stale,
+    /// e.g. an xcframework a Pods scheme doesn't process. `None` for a
+    /// `-target` build.
+    fn prepare_scheme(&self, target: &str) -> (PathBuf, Option<String>) {
+        if let Some(configured) = self.configured_scheme() {
+            let build = self.scheme_build(&configured);
+            if build.targets.contains(target)
+                && build.sdk.as_deref() == Some(self.editor_platform(target).sdk.as_str())
+            {
+                return (self.project_path.clone(), Some(configured));
+            }
+        }
+        let owning = self.project_for_target(target);
+        // A package target builds through the scheme Xcode gives the first
+        // product that builds it, in the root that lists that scheme.
+        if let Some((package, _)) = pif::registered(&owning) {
+            let scheme = package
+                .products
+                .iter()
+                .find(|(_, built)| built.iter().any(|t| t == target))
+                .map(|(name, _)| name.clone());
+            return (self.project_path.clone(), scheme);
+        }
+        let scheme = project::scheme_for_target(&owning, target);
+        (owning, scheme)
+    }
+
+    /// The scheme of `bsp.json`.
+    fn configured_scheme(&self) -> Option<String> {
+        self.live.lock().ok().and_then(|l| l.scheme.clone())
+    }
+
+    /// What a build of `scheme` builds: its build entries for running, or the
+    /// target of an autocreated scheme, and transitively their explicit
+    /// dependencies, their package targets and, unless the scheme turns them
+    /// off, their implicit dependencies: the targets whose products they link.
+    fn scheme_build(&self, scheme: &str) -> Arc<SchemeBuild> {
+        let stamps = self.prepare_stamps();
+        if let Ok(cache) = self.scheme_builds.lock()
+            && let Some(cached) = cache.get(scheme).filter(|c| c.stamps == stamps)
+        {
+            return Arc::clone(&cached.build);
+        }
+        let parsed = scheme::locate(&self.project_path, scheme)
+            .and_then(|path| scheme::parse_file(&path).ok());
+        let (entries, implicit): (Vec<String>, bool) = match &parsed {
+            Some(parsed) => (
+                parsed
+                    .build_entries
+                    .iter()
+                    .filter(|e| e.builds_for(scheme::BuildFor::Running))
+                    .map(|e| e.buildable.blueprint_name.clone())
+                    .filter(|name| !name.is_empty())
+                    .collect(),
+                parsed.build_implicit_dependencies,
+            ),
+            None => (vec![scheme.to_string()], true),
+        };
+        let products = if implicit {
+            self.targets_by_product()
+        } else {
+            BTreeMap::new()
+        };
+        let mut targets = BTreeSet::new();
+        let mut queue = entries.clone();
+        while let Some(target) = queue.pop() {
+            if targets.contains(&target) {
+                continue;
+            }
+            let owning = self.project_for_target(&target);
+            queue.extend(project::transitive_dependencies(&owning, &target).unwrap_or_default());
+            queue.extend(self.package_dependencies(&owning, &target));
+            queue.extend(
+                project::target_linked_files(&owning, &target)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|file| products.get(file).cloned()),
+            );
+            targets.insert(target);
+        }
+        let build = Arc::new(SchemeBuild {
+            targets,
+            sdk: entries.first().map(|e| self.editor_platform(e).sdk),
+        });
+        if let Ok(mut cache) = self.scheme_builds.lock() {
+            cache.insert(
+                scheme.to_string(),
+                CachedSchemeBuild {
+                    stamps,
+                    build: Arc::clone(&build),
+                },
+            );
+        }
+        build
+    }
+
+    /// The workspace's targets by the file name of their product.
+    fn targets_by_product(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for p in &self.projects {
+            let Ok(ctx) = BuildContext::open(p) else {
+                continue;
+            };
+            for t in &ctx.project.targets {
+                if let Ok(Some(file)) = project::target_product_file(p, &t.name) {
+                    out.entry(file).or_insert_with(|| t.name.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// The targets to warm at startup, those of the configured scheme last:
+    /// its build comes after every other one, so none deletes its outputs.
+    fn warm_up_targets(&self) -> Vec<String> {
+        let targets = self.current_targets();
+        let Some(configured) = self.configured_scheme() else {
+            return targets;
+        };
+        let built = self.scheme_build(&configured);
+        let (last, first): (Vec<_>, Vec<_>) =
+            targets.into_iter().partition(|t| built.targets.contains(t));
+        self.log(&format!(
+            "prepare: warm-up of {} target(s), then {} of scheme {configured}: {last:?}",
+            first.len(),
+            last.len()
+        ));
+        first.into_iter().chain(last).collect()
+    }
+
+    /// Record every target a build of `scheme` built as prepared, so each
+    /// scheme builds once. Another scheme leaves the configured scheme's
+    /// targets to it, it builds them last ([`Self::warm_up_targets`]).
+    fn record_scheme_prepare(&self, scheme: &str, stamps: &[Option<(u64, SystemTime)>], ok: bool) {
+        let configured = self
+            .configured_scheme()
+            .filter(|c| c != scheme)
+            .map(|c| self.scheme_build(&c));
+        for target in &self.scheme_build(scheme).targets {
+            if !configured
+                .as_ref()
+                .is_some_and(|c| c.targets.contains(target))
+            {
+                self.insert_prepare_record(target, stamps.to_vec(), ok);
+            }
+        }
+    }
+
+    fn insert_prepare_record(
+        &self,
+        target: &str,
+        stamps: Vec<Option<(u64, SystemTime)>>,
+        ok: bool,
+    ) {
+        if let Ok(mut prepared) = self.prepared.lock() {
+            prepared.insert(
+                target.to_string(),
+                PrepareRecord {
+                    stamps,
+                    ok,
+                    at: Instant::now(),
+                },
+            );
+        }
+    }
+
     /// The `xcodebuild` invocation that prepares `target`, and a phrase naming
     /// how, for the log.
     fn prepare_command(&self, target: &str) -> (Command, String) {
-        let mut owning = self.project_for_target(target);
-        // A package target builds through the scheme Xcode gives the first
-        // product that builds it, in the root that lists that scheme.
-        let scheme = match pif::registered(&owning) {
-            Some((package, _)) => {
-                owning.clone_from(&self.project_path);
-                package
-                    .products
-                    .iter()
-                    .find(|(_, built)| built.iter().any(|t| t == target))
-                    .map(|(name, _)| name.clone())
-            }
-            None => project::scheme_for_target(&owning, target),
-        };
+        let (owning, scheme) = self.prepare_scheme(target);
         let EditorPlatform { sdk, arch, .. } = self.editor_platform(target);
         if !cfg!(target_os = "macos") {
             return self.swift_build_prepare_command(target, &owning, scheme, &sdk);
@@ -1791,7 +1952,15 @@ impl Server {
     /// target outright. Skipping is no longer an option — the header maps a
     /// target's ObjC files need to resolve their imports exist only after a
     /// build of that target.
-    fn xcodebuild_prepare(&self, target: &str, stamps: Vec<Option<(u64, SystemTime)>>) -> bool {
+    fn xcodebuild_prepare(&self, target: &str, stamps: &[Option<(u64, SystemTime)>]) -> bool {
+        let ok = self.run_xcodebuild_prepare(target, stamps.to_vec());
+        if let (_, Some(scheme)) = self.prepare_scheme(target) {
+            self.record_scheme_prepare(&scheme, stamps, ok);
+        }
+        ok
+    }
+
+    fn run_xcodebuild_prepare(&self, target: &str, stamps: Vec<Option<(u64, SystemTime)>>) -> bool {
         let (mut cmd, how) = self.prepare_command(target);
         self.log(&format!("prepare: building {how} for target {target}"));
         // The build keeps the server's `TMPDIR`, the user's, where SwiftPM's
@@ -2857,6 +3026,117 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// A workspace like one of CocoaPods: the scheme `App` builds the target
+    /// `App`, which links `libPods-App.a`, the product of `Pods-App` in
+    /// another project, which depends on `Lib`. `Other` depends on `Lib`, too.
+    fn pods_workspace(scratch: &Path) -> PathBuf {
+        let write = |path: PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let configs = "\t\tCL = { isa = XCConfigurationList; buildConfigurations = (DBG); };\n\
+             \t\tDBG = { isa = XCBuildConfiguration; name = Debug; buildSettings = { SDKROOT = iphoneos; }; };\n";
+        write(
+            scratch.join("App.xcodeproj/project.pbxproj"),
+            &format!(
+                "// !$*UTF8*$!\n{{\n\tarchiveVersion = 1;\n\tobjects = {{\n{configs}\
+                 \t\tPROJ = {{ isa = PBXProject; buildConfigurationList = CL; mainGroup = MAIN; targets = (APP); }};\n\
+                 \t\tMAIN = {{ isa = PBXGroup; sourceTree = \"<group>\"; children = (); }};\n\
+                 \t\tLIB = {{ isa = PBXFileReference; path = \"libPods-App.a\"; sourceTree = BUILT_PRODUCTS_DIR; }};\n\
+                 \t\tBF = {{ isa = PBXBuildFile; fileRef = LIB; }};\n\
+                 \t\tFW = {{ isa = PBXFrameworksBuildPhase; files = (BF); }};\n\
+                 \t\tAPP = {{ isa = PBXNativeTarget; name = App; buildConfigurationList = CL; buildPhases = (FW); productType = \"com.apple.product-type.application\"; }};\n\
+                 \t}};\n\trootObject = PROJ;\n}}\n"
+            ),
+        );
+        write(
+            scratch.join("App.xcodeproj/xcshareddata/xcschemes/App.xcscheme"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Scheme version = \"1.7\">\n\
+             <BuildAction buildImplicitDependencies = \"YES\">\n<BuildActionEntries>\n\
+             <BuildActionEntry buildForRunning = \"YES\" buildForTesting = \"YES\">\n\
+             <BuildableReference BuildableIdentifier = \"primary\" BlueprintIdentifier = \"APP\" \
+             BuildableName = \"App.app\" BlueprintName = \"App\" ReferencedContainer = \"container:App.xcodeproj\">\n\
+             </BuildableReference>\n</BuildActionEntry>\n</BuildActionEntries>\n</BuildAction>\n</Scheme>\n",
+        );
+        write(
+            scratch.join("Pods/Pods.xcodeproj/project.pbxproj"),
+            &format!(
+                "// !$*UTF8*$!\n{{\n\tarchiveVersion = 1;\n\tobjects = {{\n{configs}\
+                 \t\tPROJ = {{ isa = PBXProject; buildConfigurationList = CL; mainGroup = MAIN; targets = (PODS, LIBT, OTHER); }};\n\
+                 \t\tMAIN = {{ isa = PBXGroup; sourceTree = \"<group>\"; children = (); }};\n\
+                 \t\tPRODUCT = {{ isa = PBXFileReference; name = \"Pods-App\"; path = \"libPods-App.a\"; sourceTree = BUILT_PRODUCTS_DIR; }};\n\
+                 \t\tDEP = {{ isa = PBXTargetDependency; target = LIBT; }};\n\
+                 \t\tDEP2 = {{ isa = PBXTargetDependency; target = LIBT; }};\n\
+                 \t\tPODS = {{ isa = PBXNativeTarget; name = \"Pods-App\"; buildConfigurationList = CL; buildPhases = (); dependencies = (DEP); productReference = PRODUCT; productType = \"com.apple.product-type.library.static\"; }};\n\
+                 \t\tLIBT = {{ isa = PBXNativeTarget; name = Lib; buildConfigurationList = CL; buildPhases = (); productType = \"com.apple.product-type.library.static\"; }};\n\
+                 \t\tOTHER = {{ isa = PBXNativeTarget; name = Other; buildConfigurationList = CL; buildPhases = (); dependencies = (DEP2); productType = \"com.apple.product-type.library.static\"; }};\n\
+                 \t}};\n\trootObject = PROJ;\n}}\n"
+            ),
+        );
+        let workspace = scratch.join("Work.xcworkspace");
+        write(
+            workspace.join("contents.xcworkspacedata"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Workspace version = \"1.0\">\n\
+             <FileRef location = \"group:App.xcodeproj\"></FileRef>\n\
+             <FileRef location = \"group:Pods/Pods.xcodeproj\"></FileRef>\n</Workspace>\n",
+        );
+        workspace
+    }
+
+    /// A scheme builds its entries, their implicit dependencies (the targets
+    /// whose products they link) and the dependencies of those. The configured
+    /// scheme prepares every target it builds, last, and other schemes leave
+    /// its targets to it, so each scheme builds once and the configured one
+    /// keeps its outputs.
+    #[test]
+    fn the_configured_scheme_prepares_its_targets_last() {
+        let scratch = crate::scratch::ScratchDir::new("sweetpad-bsp-scheme-build").unwrap();
+        let workspace = pods_workspace(&scratch);
+        let flags = parse_flags(&[
+            "--workspace".into(),
+            workspace.display().to_string(),
+            "--scheme".into(),
+            "App".into(),
+            "--sdk".into(),
+            "iphonesimulator".into(),
+        ]);
+        let server = Server::build(
+            ResolvedConfig::from_flags(workspace.clone(), &flags),
+            None,
+            Arc::new(AtomicU8::new(LogLevel::Info as u8)),
+            CommandLine::default(),
+            Sent::default().writer(),
+        )
+        .unwrap();
+
+        let app = server.scheme_build("App");
+        let built: Vec<&str> = app.targets.iter().map(String::as_str).collect();
+        assert_eq!(built, ["App", "Lib", "Pods-App"]);
+
+        assert_eq!(
+            server.prepare_scheme("Lib"),
+            (workspace.clone(), Some("App".to_string()))
+        );
+        assert_ne!(server.prepare_scheme("Other").1.as_deref(), Some("App"));
+
+        let order = server.warm_up_targets();
+        let at = |t: &str| order.iter().position(|o| o == t).unwrap();
+        assert!(
+            ["App", "Lib", "Pods-App"]
+                .iter()
+                .all(|t| at("Other") < at(t)),
+            "{order:?}"
+        );
+
+        let stamps = server.prepare_stamps();
+        let prepared = |t: &str| server.prepared.lock().unwrap().contains_key(t);
+        server.record_scheme_prepare("Other", &stamps, true);
+        assert!(prepared("Other"));
+        assert!(!prepared("Lib"), "left to the configured scheme");
+        server.record_scheme_prepare("App", &stamps, true);
+        assert!(["App", "Lib", "Pods-App"].iter().all(|t| prepared(t)));
     }
 
     /// Off macOS, sweetpad's Swift Build engine prepares a target no scheme
