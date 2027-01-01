@@ -1204,6 +1204,72 @@ pub fn target_linked_frameworks(
     Ok(out)
 }
 
+/// The file names a native target links in its Frameworks build phase
+/// (`libPods-App.a`, `Kit.framework`). Xcode builds the target whose product
+/// it is first: an implicit dependency. Empty for packages and the `.xcproj`
+/// format.
+pub fn target_linked_files(xcodeproj_path: &Path, target_name: &str) -> Result<Vec<String>, Error> {
+    if crate::pif::registered(xcodeproj_path).is_some()
+        || crate::project_xcproj::parse_if_present(xcodeproj_path)?.is_some()
+    {
+        return Ok(Vec::new());
+    }
+    let value = parse_pbxproj(xcodeproj_path)?;
+    let (objects, project_obj) = project_root(&value)?;
+    let target = find_target(objects, project_obj, target_name)?
+        .ok_or_else(|| Error::no_such_target(target_name))?;
+    Ok(target
+        .get("buildPhases")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|id| objects.get(id.as_str()?))
+        .filter(|phase| phase.get("isa").and_then(Value::as_str) == Some("PBXFrameworksBuildPhase"))
+        .flat_map(|phase| {
+            phase
+                .get("files")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .filter_map(|id| objects.get(id.as_str()?)?.get("fileRef")?.as_str())
+        .filter_map(|id| file_name(objects.get(id)?))
+        .collect())
+}
+
+/// The file name of a native target's product (`libPods-App.a`), the
+/// counterpart of [`target_linked_files`]. `None` for packages and the
+/// `.xcproj` format.
+pub fn target_product_file(
+    xcodeproj_path: &Path,
+    target_name: &str,
+) -> Result<Option<String>, Error> {
+    if crate::pif::registered(xcodeproj_path).is_some()
+        || crate::project_xcproj::parse_if_present(xcodeproj_path)?.is_some()
+    {
+        return Ok(None);
+    }
+    let value = parse_pbxproj(xcodeproj_path)?;
+    let (objects, project_obj) = project_root(&value)?;
+    let target = find_target(objects, project_obj, target_name)?
+        .ok_or_else(|| Error::no_such_target(target_name))?;
+    Ok(target
+        .get("productReference")
+        .and_then(Value::as_str)
+        .and_then(|id| objects.get(id))
+        .and_then(file_name))
+}
+
+/// The file name of a file reference: the last component of its `path`,
+/// which names the file on disk, else of its `name`.
+fn file_name(file_ref: &Value) -> Option<String> {
+    let label = file_ref
+        .get("path")
+        .or_else(|| file_ref.get("name"))?
+        .as_str()?;
+    label.rsplit('/').next().map(str::to_string)
+}
+
 /// The dynamic-library products in a target's Frameworks build phase, by
 /// product-base name (`libDynamicLib.dylib` → `DynamicLib`). The companion to
 /// [`target_linked_frameworks`] for the `-l<name>` side of the link line.

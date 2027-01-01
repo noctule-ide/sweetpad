@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use common::TempDir;
 use sweetpad_lib::project::{
     Target, is_self_buildable, open, target_dependencies, target_has_package_products,
-    target_source_files, transitive_dependencies,
+    target_linked_files, target_product_file, target_source_files, transitive_dependencies,
 };
 
 fn fixtures_root() -> PathBuf {
@@ -239,6 +239,54 @@ fn a_package_product_linked_only_through_a_product_ref_counts() {
 
     assert!(target_has_package_products(&xcodeproj, "App").unwrap());
     assert!(!target_has_package_products(&xcodeproj, "Bare").unwrap());
+}
+
+/// Xcode's implicit dependencies match the files a target links with the
+/// products of the other targets by file name: the `path` of a file reference,
+/// e.g. the CocoaPods library `libPods-App.a`, whose `name` is `Pods-App`.
+#[test]
+fn linked_files_match_the_product_files_of_other_targets() {
+    let root = TempDir::new("sweetpad-linked-files");
+    let xcodeproj = root.join("App.xcodeproj");
+    fs::create_dir_all(&xcodeproj).unwrap();
+
+    let pbxproj = "\
+// !$*UTF8*$!
+{
+\tarchiveVersion = 1;
+\tobjects = {
+\t\tPROJ = { isa = PBXProject; mainGroup = MAIN; targets = (APP, PODS); };
+\t\tMAIN = { isa = PBXGroup; sourceTree = \"<group>\"; children = (); };
+\t\tLIB = { isa = PBXFileReference; path = \"libPods-App.a\"; sourceTree = BUILT_PRODUCTS_DIR; };
+\t\tKIT = { isa = PBXFileReference; name = Kit.framework; path = Frameworks/Kit.framework; sourceTree = \"<group>\"; };
+\t\tPRODUCT = { isa = PBXFileReference; name = \"Pods-App\"; path = \"libPods-App.a\"; sourceTree = BUILT_PRODUCTS_DIR; };
+\t\tBFLIB = { isa = PBXBuildFile; fileRef = LIB; };
+\t\tBFKIT = { isa = PBXBuildFile; fileRef = KIT; };
+\t\tFRAMEWORKS = { isa = PBXFrameworksBuildPhase; files = (BFLIB, BFKIT); };
+\t\tAPP = { isa = PBXNativeTarget; name = App; buildPhases = (FRAMEWORKS); };
+\t\tPODS = { isa = PBXNativeTarget; name = \"Pods-App\"; buildPhases = (); productReference = PRODUCT; };
+\t};
+\trootObject = PROJ;
+}
+";
+    fs::write(xcodeproj.join("project.pbxproj"), pbxproj).unwrap();
+
+    assert_eq!(
+        target_linked_files(&xcodeproj, "App").unwrap(),
+        ["libPods-App.a", "Kit.framework"]
+    );
+    assert!(
+        target_linked_files(&xcodeproj, "Pods-App")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        target_product_file(&xcodeproj, "Pods-App")
+            .unwrap()
+            .as_deref(),
+        Some("libPods-App.a")
+    );
+    assert_eq!(target_product_file(&xcodeproj, "App").unwrap(), None);
 }
 
 #[test]
