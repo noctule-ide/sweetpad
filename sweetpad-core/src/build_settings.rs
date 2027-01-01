@@ -434,22 +434,7 @@ pub fn resolve_file_arguments(
         let settings = &settings;
         let file_str = file.to_string_lossy().into_owned();
         if file.extension().is_some_and(|e| e == "swift") {
-            let mut swift_inputs: Vec<String> =
-                project::target_source_files(&ctx.project.path, target)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|p| p.extension().is_some_and(|e| e == "swift"))
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect();
-            // Build-time-generated Swift (Core Data subclasses, asset symbols,
-            // intent classes, string-catalog symbols, build-rule output) is part
-            // of the module but absent from the project graph — it lives under
-            // DERIVED_SOURCES_DIR. Without it in the input set, the editor can't
-            // resolve references to those generated symbols. A no-op until a
-            // build has populated the dir.
-            if let Some(derived) = settings.get("DERIVED_SOURCES_DIR") {
-                collect_generated_swift(Path::new(derived), &mut swift_inputs);
-            }
+            let swift_inputs = swift_inputs(&ctx.project.path, target, settings);
             let macro_plugins = if has_package_products {
                 collect_macro_plugins(settings)
             } else {
@@ -470,6 +455,16 @@ pub fn resolve_file_arguments(
             }) {
                 arguments.extend(xcode::darwin_sdk_swift_flags());
             }
+            if let Some(output) = index_unit_output_path(settings, &query.arch, file, &swift_inputs)
+            {
+                arguments.push("-index-unit-output-path".into());
+                arguments.push(output);
+            }
+            // swiftc crashes precompiling the bridging header when it indexes
+            // several files at once, as SourceKit-LSP does with output paths.
+            if arguments.iter().any(|a| a == "-import-objc-header") {
+                arguments.push("-disable-bridging-pch".into());
+            }
             return Ok(compiler_args::ToolInvocation {
                 tool: "swiftc".into(),
                 arguments,
@@ -485,6 +480,62 @@ pub fn resolve_file_arguments(
         });
     }
     Err(format!("no project contained target {target}"))
+}
+
+/// The Swift files `target` compiles.
+fn swift_inputs(
+    project_path: &Path,
+    target: &str,
+    settings: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut inputs: Vec<String> = project::target_source_files(project_path, target)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "swift"))
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    // Build-time-generated Swift (Core Data subclasses, asset symbols,
+    // intent classes, string-catalog symbols, build-rule output) is part
+    // of the module but absent from the project graph — it lives under
+    // DERIVED_SOURCES_DIR. Without it in the input set, the editor can't
+    // resolve references to those generated symbols. A no-op until a
+    // build has populated the dir.
+    if let Some(derived) = settings.get("DERIVED_SOURCES_DIR") {
+        collect_generated_swift(Path::new(derived), &mut inputs);
+    }
+    inputs
+}
+
+/// The object file of the Swift `file`, which names its index unit.
+///
+/// Without it, swiftc names the unit of every file of a module after the
+/// module, so each indexed file replaces the unit of the one before.
+/// A stem shared by another input gets a hash of the path to stay unique.
+fn index_unit_output_path(
+    settings: &BTreeMap<String, String>,
+    arch: &str,
+    file: &Path,
+    inputs: &[String],
+) -> Option<String> {
+    let dir = settings.get("OBJECT_FILE_DIR_normal")?;
+    let stem = file.file_stem()?.to_string_lossy();
+    let shared = inputs
+        .iter()
+        .filter(|input| {
+            Path::new(input)
+                .file_stem()
+                .is_some_and(|s| s == stem.as_ref())
+        })
+        .count()
+        > 1;
+    let name = if shared {
+        let hash = sweetpad_lib::xcode_hash::sha256(file.to_string_lossy().as_bytes());
+        let hex = u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]);
+        format!("{stem}-{hex:08x}.o")
+    } else {
+        format!("{stem}.o")
+    };
+    Some(format!("{dir}/{arch}/{name}"))
 }
 
 /// `settings` with what the packages `target` links impart to it, as Xcode's
@@ -862,6 +913,45 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use crate::scratch::ScratchDir;
+
+    #[test]
+    fn the_index_unit_of_a_swift_file_is_its_object_file() {
+        let settings = BTreeMap::from([(
+            "OBJECT_FILE_DIR_normal".into(),
+            "/obj/Objects-normal".into(),
+        )]);
+        let inputs = ["/src/A.swift".to_string(), "/src/B.swift".to_string()];
+        assert_eq!(
+            index_unit_output_path(&settings, "arm64", Path::new("/src/A.swift"), &inputs)
+                .as_deref(),
+            Some("/obj/Objects-normal/arm64/A.o")
+        );
+    }
+
+    #[test]
+    fn swift_files_sharing_a_stem_get_distinct_index_units() {
+        let settings = BTreeMap::from([("OBJECT_FILE_DIR_normal".into(), "/obj".into())]);
+        let inputs = [
+            "/src/a/Util.swift".to_string(),
+            "/src/b/Util.swift".to_string(),
+        ];
+        let a = index_unit_output_path(&settings, "arm64", Path::new(&inputs[0]), &inputs).unwrap();
+        let b = index_unit_output_path(&settings, "arm64", Path::new(&inputs[1]), &inputs).unwrap();
+        assert_ne!(a, b);
+        assert!(
+            a.starts_with("/obj/arm64/Util-") && Path::new(&a).extension() == Some("o".as_ref()),
+            "{a}"
+        );
+    }
+
+    #[test]
+    fn no_index_unit_without_an_object_dir() {
+        let inputs = ["/src/A.swift".to_string()];
+        assert_eq!(
+            index_unit_output_path(&BTreeMap::new(), "arm64", Path::new(&inputs[0]), &inputs),
+            None
+        );
+    }
 
     fn write_file(path: &Path, bytes: &[u8], exec: bool) {
         std::fs::File::create(path)
