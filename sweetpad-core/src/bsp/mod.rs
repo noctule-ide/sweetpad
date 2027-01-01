@@ -2854,7 +2854,9 @@ fn host_arch() -> &'static str {
 /// anything unrecognized falls back to macOS. Never returns `auto`, which would
 /// reach sourcekitd as `-sdk auto` and fail to load a standard library.
 fn editor_sdk_for(sdkroot: &str, supported_platforms: &str) -> &'static str {
-    let sdkroot = sdkroot.trim().to_lowercase();
+    let sdkroot = supported_sdkroot(sdkroot, supported_platforms)
+        .trim()
+        .to_lowercase();
     let platform = if sdkroot.is_empty() || sdkroot == "auto" {
         supported_platforms.to_lowercase()
     } else {
@@ -2870,6 +2872,27 @@ fn editor_sdk_for(sdkroot: &str, supported_platforms: &str) -> &'static str {
         "xrsimulator"
     } else {
         "macosx"
+    }
+}
+
+/// `sdkroot`, or nothing when `supported_platforms` excludes its platform.
+/// A target inheriting `SDKROOT = iphoneos` from its project but supporting
+/// only `xros xrsimulator` builds for visionOS in its scheme.
+fn supported_sdkroot<'a>(sdkroot: &'a str, supported_platforms: &str) -> &'a str {
+    let supported: Vec<_> = supported_platforms
+        .split_whitespace()
+        .filter_map(platform_family)
+        .collect();
+    if supported.is_empty() {
+        return sdkroot;
+    }
+    let Some(family) = platform_family(sdkroot) else {
+        return sdkroot;
+    };
+    if supported.contains(&family) {
+        sdkroot
+    } else {
+        ""
     }
 }
 
@@ -2893,6 +2916,7 @@ fn mac_destination(arch: &str) -> Option<sweetpad_lib::destination::RunDestinati
 /// for, each named by the SDK the editor reads it with ([`platform_family`]).
 fn platform_families(sdkroot: &str, supported_platforms: &str) -> Vec<&'static str> {
     let mut out = Vec::new();
+    let sdkroot = supported_sdkroot(sdkroot, supported_platforms);
     for platform in std::iter::once(sdkroot).chain(supported_platforms.split_whitespace()) {
         if let Some(family) = platform_family(platform)
             && !out.contains(&family)
@@ -2993,7 +3017,8 @@ fn narrow(targets: &mut Vec<String>, mut rule: impl FnMut(&str) -> bool) {
 mod tests {
     use super::{
         CommandLine, LogLevel, ResolvedConfig, Server, Value, derived_data, editor_sdk_for,
-        file_uri, parse_flags, path_from_uri, pif, target_name_from_uri, write_config,
+        file_uri, parse_flags, path_from_uri, pif, platform_families, target_name_from_uri,
+        write_config,
     };
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -4040,6 +4065,15 @@ mod tests {
     }
 
     #[test]
+    fn an_sdkroot_outside_the_supported_platforms_builds_for_none() {
+        assert_eq!(
+            platform_families("iphoneos", "xros xrsimulator"),
+            vec!["xrsimulator"]
+        );
+        assert_eq!(platform_families("iphoneos", ""), vec!["iphonesimulator"]);
+    }
+
+    #[test]
     fn editor_sdk_from_supported_platforms_when_auto() {
         // The IceCubesApp case: SDKROOT = auto, platform comes from SUPPORTED_PLATFORMS.
         assert_eq!(
@@ -4054,5 +4088,14 @@ mod tests {
         );
         // No usable info → macOS default (never `auto`, which breaks stdlib loading).
         assert_eq!(editor_sdk_for("auto", ""), "macosx");
+        // An inherited SDKROOT outside SUPPORTED_PLATFORMS is ignored.
+        assert_eq!(
+            editor_sdk_for("iphoneos", "xros xrsimulator"),
+            "xrsimulator"
+        );
+        assert_eq!(
+            editor_sdk_for("iphoneos", "iphoneos iphonesimulator"),
+            "iphonesimulator"
+        );
     }
 }
