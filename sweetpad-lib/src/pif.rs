@@ -466,7 +466,7 @@ fn configurations(list: &Json) -> Vec<(String, Vec<Assignment>)> {
 /// condition becomes one `[sdk=…*]` assignment per SDK it names, since the
 /// resolver matches SDKs, not PIF platform filters; Mac Catalyst has no SDK
 /// of its own and drops.
-fn assignments(key: &str, value: &Json) -> Vec<Assignment> {
+pub(crate) fn assignments(key: &str, value: &Json) -> Vec<Assignment> {
     let value = match value {
         Json::String(s) => s.clone(),
         Json::Array(items) => items

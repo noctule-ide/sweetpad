@@ -310,15 +310,12 @@ pub fn swift_arguments(
     }
 
     // --- Clang importer flags ----------------------------------------------
+    emit_clang_importer_search_paths(&mut a, settings, arch);
     // GCC_PREPROCESSOR_DEFINITIONS reach the embedded clang importer as -Xcc -D.
     // Quote-aware: `APP_NAME='My App'` is one define — a plain whitespace
     // split would tear it into two garbage macros with unbalanced quotes.
     for def in ws_quoted(get("GCC_PREPROCESSOR_DEFINITIONS")) {
         a.pair("-Xcc", &format!("-D{def}"));
-    }
-    // The products `include` dir, where Xcode drops generated module maps.
-    if let Some(products) = get("BUILT_PRODUCTS_DIR") {
-        a.pair("-Xcc", &format!("-I{products}/include"));
     }
 
     // --- Module / header emission ------------------------------------------
@@ -475,6 +472,25 @@ fn emit_parse_as_library(a: &mut ArgBuilder, settings: &Settings, inputs: &[Stri
     );
     if yes("SWIFT_LIBRARIES_ONLY") || (lone_file && !yes("SWIFT_DISABLE_PARSE_AS_LIBRARY")) {
         a.flag("-parse-as-library");
+    }
+}
+
+/// The header search paths of clang for the clang importer, spelled as Xcode
+/// passes them: `-I` joined to its path, other flags apart. A bridging
+/// header's imports need the header maps and `HEADER_SEARCH_PATHS`, e.g. of
+/// CocoaPods.
+fn emit_clang_importer_search_paths(a: &mut ArgBuilder, settings: &Settings, arch: &str) {
+    let mut seen = BTreeSet::new();
+    for (flag, path) in clang_header_search_paths(settings, arch) {
+        if !seen.insert((flag, path.clone())) {
+            continue;
+        }
+        if flag == "-I" {
+            a.pair("-Xcc", &format!("-I{path}"));
+        } else {
+            a.pair("-Xcc", flag);
+            a.pair("-Xcc", &path);
+        }
     }
 }
 
@@ -736,22 +752,17 @@ fn emit_custom_cflags(a: &mut ArgBuilder, settings: &Settings, file_types: &BTre
     }
 }
 
-/// Emit the clang header/framework search paths. The build system adds these
-/// from the core build settings (not the Clang xcspec): the target's generated
-/// header maps, the products dir's generated-headers `include` subdir +
-/// `HEADER_SEARCH_PATHS` as `-I`, the target's generated-sources dirs, the
-/// products dir + `FRAMEWORK_SEARCH_PATHS` as `-F`, the system framework paths
-/// as `-iframework`, and the user/system header paths as `-iquote`/`-isystem`. Each `flag`/path pair is emitted once (a
-/// setting often re-inherits the products dir), as `emit_library_paths` does
-/// for `-L`.
-fn emit_clang_search_paths(a: &mut ArgBuilder, settings: &Settings, arch: &str) {
+/// The header search paths the build passes to clang, and through `-Xcc` to
+/// the clang importer of swiftc: the target's header maps, the products dir's
+/// generated-headers `include` subdir and `HEADER_SEARCH_PATHS` as `-I`, then
+/// the target's generated-sources dirs.
+fn clang_header_search_paths(settings: &Settings, arch: &str) -> Vec<(&'static str, String)> {
     let get = |k: &str| settings.get(k).map(String::as_str);
-    let products = get("BUILT_PRODUCTS_DIR");
-    let mut paths: Vec<(&str, String)> = header_map_paths(settings);
+    let mut paths = header_map_paths(settings);
 
     // `-I`: the products generated-headers dir, then HEADER_SEARCH_PATHS. (Bare
     // `BUILT_PRODUCTS_DIR` is a Swift-module path, not a clang header path.)
-    if let Some(p) = products {
+    if let Some(p) = get("BUILT_PRODUCTS_DIR") {
         paths.push(("-I", format!("{p}/include")));
     }
     paths.extend(
@@ -776,6 +787,21 @@ fn emit_clang_search_paths(a: &mut ArgBuilder, settings: &Settings, arch: &str) 
             }
         }
     }
+    paths
+}
+
+/// Emit the clang header/framework search paths. The build system adds these
+/// from the core build settings (not the Clang xcspec): the target's generated
+/// header maps, the products dir's generated-headers `include` subdir +
+/// `HEADER_SEARCH_PATHS` as `-I`, the target's generated-sources dirs, the
+/// products dir + `FRAMEWORK_SEARCH_PATHS` as `-F`, the system framework paths
+/// as `-iframework`, and the user/system header paths as `-iquote`/`-isystem`. Each `flag`/path pair is emitted once (a
+/// setting often re-inherits the products dir), as `emit_library_paths` does
+/// for `-L`.
+fn emit_clang_search_paths(a: &mut ArgBuilder, settings: &Settings, arch: &str) {
+    let get = |k: &str| settings.get(k).map(String::as_str);
+    let products = get("BUILT_PRODUCTS_DIR");
+    let mut paths = clang_header_search_paths(settings, arch);
 
     // `-F`: the products dir, then FRAMEWORK_SEARCH_PATHS; then
     // SYSTEM_FRAMEWORK_SEARCH_PATHS as `-iframework`, less a path already
@@ -2109,6 +2135,41 @@ mod tests {
             let want = (flag.to_string(), format!("{t}/Widget{suffix}"));
             assert!(got.contains(&want), "missing {want:?} in {got:?}");
         }
+    }
+
+    /// The clang importer of swiftc gets clang's header paths as Xcode passes
+    /// them: the header maps, the products `include` dir, then
+    /// `HEADER_SEARCH_PATHS`, `-I` joined to its path.
+    #[test]
+    fn swift_passes_the_header_search_paths_to_the_clang_importer() {
+        let temp = scratch("importer");
+        let mut s = hmap_settings(&temp, "Widget", true);
+        s.insert(
+            "HEADER_SEARCH_PATHS".into(),
+            "/pods/Headers/Public \"/pods/Headers/Public/Some Pod\"".into(),
+        );
+        let args = swift_arguments(&s, "arm64", &[], &[], "26.5.0", false, &[]);
+        let t = temp.to_string_lossy();
+        let importer: Vec<&str> = args
+            .windows(2)
+            .filter(|w| w[0] == "-Xcc")
+            .map(|w| w[1].as_str())
+            .filter(|a| !a.starts_with("-D"))
+            .collect();
+        assert_eq!(
+            importer,
+            [
+                "-iquote".to_string(),
+                format!("{t}/Widget-generated-files.hmap"),
+                format!("-I{t}/Widget-own-target-headers.hmap"),
+                format!("-I{t}/Widget-all-non-framework-target-headers.hmap"),
+                "-iquote".to_string(),
+                format!("{t}/Widget-project-headers.hmap"),
+                "-I/dd/Build/Products/Debug/include".to_string(),
+                "-I/pods/Headers/Public".to_string(),
+                "-I/pods/Headers/Public/Some Pod".to_string(),
+            ]
+        );
     }
 
     #[test]

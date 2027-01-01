@@ -33,6 +33,7 @@ pub mod pbxproj_merge;
 mod pbxproj_refs;
 pub mod pbxproj_writer;
 pub mod pif;
+pub mod pif_cache;
 mod pif_file_types;
 mod pif_sync;
 pub mod project;
