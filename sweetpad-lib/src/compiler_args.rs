@@ -1732,9 +1732,13 @@ fn ws_unquoted(v: Option<&str>) -> Vec<String> {
     out
 }
 
-/// `5.0` → `5`, `6.0` → `6`; anything else (e.g. `4.2`) is passed through.
+/// The language mode of `SWIFT_VERSION`: its major version (`5.5` → `5`),
+/// except `4.2`, the only minor version swiftc accepts.
 fn swift_version(v: &str) -> &str {
-    v.strip_suffix(".0").unwrap_or(v)
+    if v.starts_with("4.2") {
+        return "4.2";
+    }
+    v.split('.').next().unwrap_or(v)
 }
 
 /// Debug info is on unless the format is empty / explicitly none.
@@ -1788,10 +1792,13 @@ mod tests {
     use crate::testdir::TempDir;
 
     #[test]
-    fn swift_version_strips_dot_zero() {
+    fn swift_version_is_the_language_mode() {
         assert_eq!(swift_version("5.0"), "5");
         assert_eq!(swift_version("6.0"), "6");
         assert_eq!(swift_version("4.2"), "4.2");
+        assert_eq!(swift_version("5.5"), "5");
+        assert_eq!(swift_version("5.10"), "5");
+        assert_eq!(swift_version("6"), "6");
     }
 
     #[test]
