@@ -460,6 +460,11 @@ pub fn resolve_file_arguments(
                 arguments.push("-index-unit-output-path".into());
                 arguments.push(output);
             }
+            // swiftc crashes precompiling the bridging header when it indexes
+            // several files at once, as SourceKit-LSP does with output paths.
+            if arguments.iter().any(|a| a == "-import-objc-header") {
+                arguments.push("-disable-bridging-pch".into());
+            }
             return Ok(compiler_args::ToolInvocation {
                 tool: "swiftc".into(),
                 arguments,
